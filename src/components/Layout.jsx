@@ -524,7 +524,7 @@ export default function Layout({ children, onSearchNavigate }) {
       )}
 
       {/* 2. MAIN APPLICATION CONTENT */}
-      <div className="flex-1 overflow-y-auto relative">{children}</div>
+      <div className="flex-1 min-h-0 relative flex flex-col overflow-hidden h-full">{children}</div>
     </div>
   );
 }

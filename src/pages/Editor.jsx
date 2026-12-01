@@ -1,7 +1,19 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import JoditEditor from "jodit-react";
 import toast from "react-hot-toast";
 import TreeView from "../components/Sidebar/TreeView";
+import {
+  MapPin,
+  Crosshair,
+  Target,
+  Image as ImageIcon,
+  Plus,
+  Trash2,
+  CheckCircle2,
+  AlertCircle,
+  ExternalLink,
+  Upload,
+} from "lucide-react";
 
 export default function Editor({ manualId, onBack }) {
   const [tree, setTree] = useState([]);
@@ -29,6 +41,9 @@ export default function Editor({ manualId, onBack }) {
   // Advanced Editor States
   const [diagnostic, setDiagnostic] = useState({ question: "", yesModuleId: "", noModuleId: "" });
   const [hotspots, setHotspots] = useState([]);
+  const [selectedHotspotIndex, setSelectedHotspotIndex] = useState(null);
+  const [mapperImage, setMapperImage] = useState(null);
+  const [cursorCoords, setCursorCoords] = useState(null);
   const [mappedParts, setMappedParts] = useState([]);
   const [globalInventory, setGlobalInventory] = useState([]);
   const [activeTab, setActiveTab] = useState("content"); // 'content', 'advanced', 'logistics'
@@ -52,6 +67,67 @@ export default function Editor({ manualId, onBack }) {
   useEffect(() => { diagnosticRef.current = diagnostic; }, [diagnostic]);
   useEffect(() => { hotspotsRef.current = hotspots; }, [hotspots]);
   useEffect(() => { mappedPartsRef.current = mappedParts; }, [mappedParts]);
+
+  // Extract or sync schematic drawing for visual hotspot mapping
+  useEffect(() => {
+    if (content) {
+      const match = content.match(/<img[^>]+src=["']([^"']+)["']/i);
+      if (match) {
+        setMapperImage(match[1]);
+      } else if (!mapperImage) {
+        setMapperImage("/sample-schematic.svg");
+      }
+    } else if (!mapperImage) {
+      setMapperImage("/sample-schematic.svg");
+    }
+  }, [content]);
+
+  const handleCanvasClick = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const x = Math.max(0, Math.min(100, Math.round(((e.clientX - rect.left) / rect.width) * 100)));
+    const y = Math.max(0, Math.min(100, Math.round(((e.clientY - rect.top) / rect.height) * 100)));
+
+    if (selectedHotspotIndex !== null && hotspots[selectedHotspotIndex]) {
+      const next = [...hotspots];
+      next[selectedHotspotIndex] = { ...next[selectedHotspotIndex], x, y };
+      setHotspots(next);
+      toast.success(`Placed Hotspot #${selectedHotspotIndex + 1} at X: ${x}%, Y: ${y}%`);
+    } else {
+      const newIndex = hotspots.length;
+      const newSpot = {
+        label: `Hotspot #${newIndex + 1}`,
+        x,
+        y,
+        width: 10,
+        height: 10,
+        target_module_id: "",
+      };
+      setHotspots([...hotspots, newSpot]);
+      setSelectedHotspotIndex(newIndex);
+      toast.success(`Created Hotspot #${newIndex + 1} at X: ${x}%, Y: ${y}%`);
+    }
+  };
+
+  const handleCanvasMouseMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const x = Math.max(0, Math.min(100, Math.round(((e.clientX - rect.left) / rect.width) * 100)));
+    const y = Math.max(0, Math.min(100, Math.round(((e.clientY - rect.top) / rect.height) * 100)));
+    setCursorCoords({ x, y });
+  };
+
+  const handleChangeSchematicImage = async () => {
+    try {
+      const url = await window.api.uploadAsset?.();
+      if (url) {
+        setMapperImage(url);
+        toast.success("Schematic drawing selected for hotspot mapping");
+      }
+    } catch (e) {
+      toast.error("Failed to upload drawing");
+    }
+  };
 
   // Dual-persistence helpers
   const extractMetaBg = (html) => {
@@ -100,8 +176,16 @@ export default function Editor({ manualId, onBack }) {
       theme: "dark",
       height: "100%",
       minHeight: "100%",
+      maxHeight: "100%",
+      globalFullSize: false,
       toolbarAdaptive: false,
       toolbarSticky: false,
+      resizable: false,
+      allowResizeX: false,
+      allowResizeY: false,
+      statusbar: true,
+      showCharsCounter: true,
+      showWordsCounter: true,
       buttons: [
         "source", "|",
         "bold", "strikethrough", "underline", "italic", "|",
@@ -119,6 +203,22 @@ export default function Editor({ manualId, onBack }) {
     }),
     []
   );
+
+  const handleEditorReady = useCallback((jodit) => {
+    if (!jodit) return;
+    editorRef.current = jodit;
+    jodit.events?.on("toggleFullSize afterResize", () => {
+      requestAnimationFrame(() => {
+        if (jodit.workplace) {
+          jodit.workplace.style.overflowY = "auto";
+          jodit.workplace.style.height = "100%";
+        }
+        if (jodit.container && !jodit.isFullSize) {
+          jodit.container.style.height = "100%";
+        }
+      });
+    });
+  }, []);
 
   const loadTree = async () => {
     const data = await window.api.getManualTree(manualId);
@@ -705,7 +805,7 @@ export default function Editor({ manualId, onBack }) {
             <div className="flex-1 min-h-0 flex flex-col p-4 relative overflow-hidden">
               {activeTab === "content" && (
                 <div 
-                  className="w-full h-full flex-1 min-h-0 flex flex-col rounded-xl shadow-lg border border-slate-800 custom-jodit-container transition-colors overflow-hidden"
+                  className="w-full h-full flex-1 min-h-0 flex flex-col rounded-xl shadow-lg custom-jodit-container transition-colors overflow-hidden"
                   style={{
                     backgroundColor: bgColor || "#0B0E11",
                     "--editor-page-bg": bgColor || "#0B0E11",
@@ -715,6 +815,7 @@ export default function Editor({ manualId, onBack }) {
                   <JoditEditor
                     key={selectedNode?.id}
                     ref={editorRef}
+                    editorRef={handleEditorReady}
                     value={content}
                     config={config}
                     onBlur={(newContent) => {
@@ -770,64 +871,309 @@ export default function Editor({ manualId, onBack }) {
               )}
 
               {activeTab === "advanced" && (nodeType === "exploded_view" || nodeType === "ipb") && (
-                <div className="p-8 max-w-4xl mx-auto space-y-6">
-                  <div className="flex justify-between items-center mb-6">
-                    <h2 className="text-xl text-vector-accent">Interactive Hotspot Matrix</h2>
-                    <button 
-                      onClick={() => setHotspots([...hotspots, { label: "New Area", x: 50, y: 50, width: 20, height: 20, target_module_id: "" }])}
-                      className="rounded bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-500"
-                    >
-                      + ADD HOTSPOT
-                    </button>
-                  </div>
-                  <div className="space-y-4">
-                    {hotspots.map((h, i) => (
-                      <div key={i} className="flex gap-4 border border-gray-700 bg-gray-800 p-4 rounded items-end">
-                        <div className="flex-1">
-                          <label className="text-[10px] uppercase text-gray-500 block mb-1">Overlay Label</label>
-                          <input value={h.label} onChange={(e) => { const n = [...hotspots]; n[i].label = e.target.value; setHotspots(n); }} className="w-full p-2 bg-gray-900 text-white border border-gray-700 rounded text-sm"/>
-                        </div>
-                        <div className="w-20">
-                          <label className="text-[10px] uppercase text-gray-500 block mb-1">X (%)</label>
-                          <input value={h.x} onChange={(e) => { const n = [...hotspots]; n[i].x = e.target.value; setHotspots(n); }} className="w-full p-2 bg-gray-900 text-white border border-gray-700 rounded text-sm text-center"/>
-                        </div>
-                        <div className="w-20">
-                          <label className="text-[10px] uppercase text-gray-500 block mb-1">Y (%)</label>
-                          <input value={h.y} onChange={(e) => { const n = [...hotspots]; n[i].y = e.target.value; setHotspots(n); }} className="w-full p-2 bg-gray-900 text-white border border-gray-700 rounded text-sm text-center"/>
-                        </div>
-                        <div className="w-52">
-                          <label className="text-[10px] uppercase text-gray-500 block mb-1">Target Module Page</label>
-                          <select
-                            value={h.target_module_id || ""}
-                            onChange={(e) => {
-                              const n = [...hotspots];
-                              n[i].target_module_id = e.target.value ? parseInt(e.target.value) : null;
-                              setHotspots(n);
-                            }}
-                            className="w-full p-2 bg-gray-900 text-white border border-gray-700 rounded text-xs truncate"
-                          >
-                            <option value="">-- No Redirection --</option>
-                            {(() => {
-                              const flat = [];
-                              const flatten = (nodes) => {
-                                for (const node of nodes) {
-                                  flat.push(node);
-                                  if (node.children) flatten(node.children);
-                                }
-                              };
-                              flatten(tree || []);
-                              return flat.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.dm_code || `MOD-${m.id}`}: {m.title}
-                                </option>
-                              ));
-                            })()}
-                          </select>
-                        </div>
-                        <button onClick={() => { const n = hotspots.filter((_, idx) => idx !== i); setHotspots(n); }} className="p-2 text-red-500 hover:text-red-400">✖</button>
+                <div className="p-6 max-w-5xl mx-auto space-y-6">
+                  {/* Mapper Header & Mode Banner */}
+                  <div className="flex flex-wrap justify-between items-center gap-3 border-b border-slate-800 pb-4">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <Crosshair size={20} className="text-sky-400" />
+                        <h2 className="text-lg font-bold text-white tracking-tight">Interactive Spatial Hotspot Mapper</h2>
+                        <span className="text-[10px] font-mono uppercase bg-sky-500/10 text-sky-400 border border-sky-500/20 px-2 py-0.5 rounded">
+                          JSG 0852 Vector Matrix
+                        </span>
                       </div>
-                    ))}
-                    {hotspots.length === 0 && <p className="text-gray-500 italic text-center p-8 border border-dashed border-gray-700 rounded">No interactive overlays mapped. Add one to generate SVG bounding boxes.</p>}
+                      <p className="text-xs text-slate-400 mt-1">
+                        Click directly on the schematic to set hotspot coordinates, or select any point below to reposition.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={handleChangeSchematicImage}
+                        className="rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 text-xs font-medium border border-slate-700 flex items-center gap-1.5 transition-colors"
+                        title="Upload a new technical drawing for hotspot mapping"
+                      >
+                        <Upload size={13} />
+                        <span>Change Drawing</span>
+                      </button>
+                      <button 
+                        type="button"
+                        onClick={() => {
+                          const newIdx = hotspots.length;
+                          setHotspots([...hotspots, { label: `Callout ${newIdx + 1}`, x: 50, y: 50, width: 10, height: 10, target_module_id: "" }]);
+                          setSelectedHotspotIndex(newIdx);
+                        }}
+                        className="rounded-lg bg-sky-600 hover:bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-white transition-all shadow-sm flex items-center gap-1.5"
+                      >
+                        <Plus size={14} />
+                        <span>Add Hotspot</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mode Indicator Bar */}
+                  <div className={`p-3 rounded-lg border text-xs flex items-center justify-between transition-colors ${
+                    selectedHotspotIndex !== null && hotspots[selectedHotspotIndex]
+                      ? "bg-sky-950/40 border-sky-500/40 text-sky-300"
+                      : "bg-slate-900 border-slate-800 text-slate-300"
+                  }`}>
+                    <div className="flex items-center gap-2">
+                      <Target size={15} className={selectedHotspotIndex !== null ? "text-sky-400 animate-pulse" : "text-slate-400"} />
+                      {selectedHotspotIndex !== null && hotspots[selectedHotspotIndex] ? (
+                        <span>
+                          <strong>Targeting Hotspot #{selectedHotspotIndex + 1} ("{hotspots[selectedHotspotIndex].label}"):</strong> Click anywhere on the drawing canvas to position this point.
+                        </span>
+                      ) : (
+                        <span>
+                          <strong>Click-to-Place Mode:</strong> Click anywhere on the schematic to place a new hotspot pin at that exact point.
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      {cursorCoords && (
+                        <span className="font-mono text-[11px] bg-slate-950 px-2 py-0.5 rounded border border-slate-800 text-slate-400">
+                          Cursor: X {cursorCoords.x}% • Y {cursorCoords.y}%
+                        </span>
+                      )}
+                      {selectedHotspotIndex !== null && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedHotspotIndex(null)}
+                          className="text-[11px] text-slate-400 hover:text-white underline underline-offset-2"
+                        >
+                          Deselect
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Interactive Drawing Schematic Canvas */}
+                  <div className="relative w-full rounded-xl border border-slate-800 bg-slate-950 shadow-2xl overflow-hidden group">
+                    <div
+                      className="relative w-full max-h-[500px] overflow-hidden flex items-center justify-center cursor-crosshair select-none bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:16px_16px]"
+                      onClick={handleCanvasClick}
+                      onMouseMove={handleCanvasMouseMove}
+                      onMouseLeave={() => setCursorCoords(null)}
+                    >
+                      <img
+                        src={mapperImage || "/sample-schematic.svg"}
+                        alt="Schematic Hotspot Canvas"
+                        className="w-full h-auto max-h-[500px] object-contain pointer-events-none select-none transition-opacity"
+                        onError={(e) => {
+                          e.target.src = "/sample-schematic.svg";
+                        }}
+                      />
+
+                      {/* Overlaid Interactive Hotspot Pins */}
+                      {hotspots.map((h, i) => {
+                        const isSelected = selectedHotspotIndex === i;
+                        return (
+                          <div
+                            key={i}
+                            style={{
+                              left: `${h.x}%`,
+                              top: `${h.y}%`,
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedHotspotIndex(isSelected ? null : i);
+                            }}
+                            className={`absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1.5 cursor-pointer z-20 group/pin transition-transform ${
+                              isSelected ? "scale-125 z-30" : "hover:scale-110"
+                            }`}
+                          >
+                            <span
+                              className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold font-mono shadow-xl transition-all ${
+                                isSelected
+                                  ? "bg-sky-500 text-white ring-4 ring-sky-400/50 ring-offset-2 ring-offset-slate-950 scale-110"
+                                  : "bg-slate-900/90 text-sky-400 border border-sky-500/70 hover:bg-sky-600 hover:text-white"
+                              }`}
+                            >
+                              {i + 1}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold tracking-wide whitespace-nowrap shadow-md backdrop-blur-md border transition-colors ${
+                                isSelected
+                                  ? "bg-sky-600/95 text-white border-sky-400"
+                                  : "bg-slate-900/90 text-slate-300 border-slate-700/80 group-hover/pin:border-sky-500/60"
+                              }`}
+                            >
+                              {h.label || `Callout ${i + 1}`}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Hotspots Specification List */}
+                  <div className="space-y-3">
+                    <div className="flex justify-between items-center text-xs text-slate-400 px-1 font-medium">
+                      <span>Mapped Hotspot List ({hotspots.length})</span>
+                      <span>Target Point (X%, Y%) &amp; Dynamic Module Jump</span>
+                    </div>
+
+                    {hotspots.map((h, i) => {
+                      const isSelected = selectedHotspotIndex === i;
+                      return (
+                        <div
+                          key={i}
+                          className={`flex flex-wrap items-center gap-3 p-3.5 rounded-xl border transition-all ${
+                            isSelected
+                              ? "bg-slate-800/90 border-sky-500 shadow-md ring-1 ring-sky-500/40"
+                              : "bg-slate-900/80 border-slate-800 hover:border-slate-700"
+                          }`}
+                        >
+                          {/* Number Badge & Selection Button */}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedHotspotIndex(isSelected ? null : i)}
+                            className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-xs font-mono transition-colors shrink-0 ${
+                              isSelected
+                                ? "bg-sky-500 text-white"
+                                : "bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700"
+                            }`}
+                            title="Click to toggle target placement mode on the canvas"
+                          >
+                            #{i + 1}
+                          </button>
+
+                          {/* Hotspot Label Input */}
+                          <div className="flex-1 min-w-[180px]">
+                            <label className="text-[10px] uppercase font-semibold text-slate-400 block mb-1">
+                              Callout Label
+                            </label>
+                            <input
+                              value={h.label}
+                              onChange={(e) => {
+                                const n = [...hotspots];
+                                n[i].label = e.target.value;
+                                setHotspots(n);
+                              }}
+                              placeholder="e.g. Barrel Nut Assembly"
+                              className="w-full px-3 py-1.5 bg-slate-950 text-white border border-slate-700 rounded-lg text-xs outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+                            />
+                          </div>
+
+                          {/* Coordinates (X & Y) with Click Button */}
+                          <div className="flex items-center gap-2">
+                            <div className="w-16">
+                              <label className="text-[10px] uppercase font-semibold text-slate-400 block mb-1 text-center">
+                                X (%)
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                value={h.x}
+                                onChange={(e) => {
+                                  const n = [...hotspots];
+                                  n[i].x = Math.max(0, Math.min(100, parseFloat(e.target.value) || 0));
+                                  setHotspots(n);
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-950 text-sky-400 border border-slate-700 rounded-lg text-xs font-mono text-center outline-none focus:border-sky-500"
+                              />
+                            </div>
+
+                            <div className="w-16">
+                              <label className="text-[10px] uppercase font-semibold text-slate-400 block mb-1 text-center">
+                                Y (%)
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                value={h.y}
+                                onChange={(e) => {
+                                  const n = [...hotspots];
+                                  n[i].y = Math.max(0, Math.min(100, parseFloat(e.target.value) || 0));
+                                  setHotspots(n);
+                                }}
+                                className="w-full px-2 py-1.5 bg-slate-950 text-sky-400 border border-slate-700 rounded-lg text-xs font-mono text-center outline-none focus:border-sky-500"
+                              />
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedHotspotIndex(i);
+                                toast("Click anywhere on the schematic above to position this hotspot pin.", {
+                                  icon: "🎯",
+                                });
+                              }}
+                              className={`px-2.5 py-1.5 mt-4 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1 ${
+                                isSelected
+                                  ? "bg-sky-500 text-white border-sky-400"
+                                  : "bg-slate-800 text-slate-300 hover:text-white border-slate-700 hover:bg-slate-700"
+                              }`}
+                              title="Click to place or move point on canvas"
+                            >
+                              <Crosshair size={13} />
+                              <span className="hidden sm:inline">Set Point</span>
+                            </button>
+                          </div>
+
+                          {/* Target Module Dropdown */}
+                          <div className="w-56 min-w-[160px]">
+                            <label className="text-[10px] uppercase font-semibold text-slate-400 block mb-1">
+                              Target Module Redirection
+                            </label>
+                            <select
+                              value={h.target_module_id || ""}
+                              onChange={(e) => {
+                                const n = [...hotspots];
+                                n[i].target_module_id = e.target.value ? parseInt(e.target.value) : null;
+                                setHotspots(n);
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-slate-950 text-slate-200 border border-slate-700 rounded-lg text-xs outline-none focus:border-sky-500 truncate"
+                            >
+                              <option value="">-- No Redirection --</option>
+                              {(() => {
+                                const flat = [];
+                                const flatten = (nodes) => {
+                                  for (const node of nodes) {
+                                    flat.push(node);
+                                    if (node.children) flatten(node.children);
+                                  }
+                                };
+                                flatten(tree || []);
+                                return flat.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.dm_code || `MOD-${m.id}`}: {m.title}
+                                  </option>
+                                ));
+                              })()}
+                            </select>
+                          </div>
+
+                          {/* Delete Action */}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const n = hotspots.filter((_, idx) => idx !== i);
+                              setHotspots(n);
+                              if (selectedHotspotIndex === i) setSelectedHotspotIndex(null);
+                            }}
+                            className="p-2 text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-lg transition-colors mt-4"
+                            title="Delete Hotspot"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
+                      );
+                    })}
+
+                    {hotspots.length === 0 && (
+                      <div className="text-slate-500 text-center p-8 border border-dashed border-slate-800 rounded-xl bg-slate-900/40">
+                        <Crosshair size={28} className="mx-auto text-slate-600 mb-2" />
+                        <p className="text-xs font-medium text-slate-400">No interactive hotspots mapped yet.</p>
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Click anywhere on the technical drawing above or click "+ Add Hotspot" to begin mapping spatial coordinates.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

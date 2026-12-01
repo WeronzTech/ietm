@@ -560,9 +560,14 @@ app.whenReady().then(() => {
       // 1. Wipe old internal/test users and sessions
       custDb.pragma("foreign_keys = OFF");
       custDb.prepare("DELETE FROM security_questions").run();
-
+      custDb.prepare("DELETE FROM audit_logs").run();
+      custDb.prepare("DELETE FROM bookmarks").run();
+      custDb.prepare("DELETE FROM annotations").run();
+      custDb.prepare("DELETE FROM annotation_replies").run();
+      custDb.prepare("DELETE FROM user_sessions").run();
       custDb.prepare("DELETE FROM users").run();
 
+      const provisionUsers = [];
 
       // 2. Insert Client Operator
       if (operatorUsername && operatorPassword) {
@@ -570,6 +575,14 @@ app.whenReady().then(() => {
         custDb.prepare(
           "INSERT INTO users (username, password, role, access_level, unit_code) VALUES (?, ?, ?, ?, ?)"
         ).run(operatorUsername.trim(), opHash, "operator", 1, sanitizedCompany);
+
+        provisionUsers.push({
+          username: operatorUsername.trim(),
+          password: operatorPassword.trim(),
+          role: "operator",
+          access_level: 1,
+          unit_code: sanitizedCompany,
+        });
       }
 
       // 3. Insert Client Admin (if provided)
@@ -578,23 +591,88 @@ app.whenReady().then(() => {
         custDb.prepare(
           "INSERT INTO users (username, password, role, access_level, unit_code) VALUES (?, ?, ?, ?, ?)"
         ).run(adminUsername.trim(), admHash, "admin", 3, sanitizedCompany);
+
+        provisionUsers.push({
+          username: adminUsername.trim(),
+          password: adminPassword.trim(),
+          role: "admin",
+          access_level: 3,
+          unit_code: sanitizedCompany,
+        });
       }
 
-      // 4. Filter manuals if specific ones were selected
+      // 4. Handle Manuals:
+      // If specific manuals were selected, keep ONLY those.
+      // If NO manuals were selected (clean delivery build), WIPE ALL manuals completely so the client starts with 0 manuals!
       if (Array.isArray(selectedManualIds) && selectedManualIds.length > 0) {
         const placeholders = selectedManualIds.map(() => "?").join(",");
         custDb.prepare(`DELETE FROM manuals WHERE id NOT IN (${placeholders})`).run(...selectedManualIds);
         custDb.prepare(`DELETE FROM modules WHERE manual_id NOT IN (${placeholders})`).run(...selectedManualIds);
+        custDb.prepare(`DELETE FROM glossary WHERE manual_id NOT IN (${placeholders})`).run(...selectedManualIds);
+        custDb.prepare(`DELETE FROM revisions WHERE manual_id NOT IN (${placeholders})`).run(...selectedManualIds);
+      } else {
+        // Complete Clean Slate: 0 default manuals in client installer
+        custDb.prepare("DELETE FROM manuals").run();
+        custDb.prepare("DELETE FROM modules").run();
+        custDb.prepare("DELETE FROM hotspots").run();
+        custDb.prepare("DELETE FROM diagnostics").run();
+        custDb.prepare("DELETE FROM module_parts").run();
+        custDb.prepare("DELETE FROM glossary").run();
+        custDb.prepare("DELETE FROM revisions").run();
+        custDb.prepare("DELETE FROM manual_assets").run();
       }
 
+      custDb.pragma("foreign_keys = ON");
       custDb.close();
+
+      // 5. Generate client-provision.json (Portable automated provisioning file)
+      const provisionData = {
+        company: sanitizedCompany,
+        generated_at: new Date().toISOString(),
+        note: "Automatic client installer provisioning configuration",
+        users: provisionUsers,
+      };
+      const provisionFilePath = path.join(outDir, "client-provision.json");
+      fs.writeFileSync(provisionFilePath, JSON.stringify(provisionData, null, 2), "utf8");
+
+      // 6. Generate Official Handover Receipt
+      const receiptPath = path.join(outDir, "CLIENT_CREDENTIALS_HANDOVER.txt");
+      const receiptText = [
+        "================================================================================",
+        "          JSG 0852 LEVEL-4 IETM - SECURE CLIENT HANDOVER DOCUMENT",
+        "================================================================================",
+        `Client / Military Unit: ${sanitizedCompany}`,
+        `Generated Date        : ${new Date().toLocaleString()}`,
+        "--------------------------------------------------------------------------------",
+        "AUTHORIZED CLIENT CREDENTIALS:",
+        operatorUsername ? `1. OPERATOR ACCOUNT:\n   - Username: ${operatorUsername.trim()}\n   - Default Password: ${operatorPassword.trim()}\n   - Clearance: Class 4 Field Maintenance` : "",
+        adminUsername ? `2. ADMINISTRATOR ACCOUNT:\n   - Username: ${adminUsername.trim()}\n   - Default Password: ${adminPassword.trim()}\n   - Clearance: Master Administrator` : "",
+        "--------------------------------------------------------------------------------",
+        "AUTOMATIC CLIENT INSTALLER INTEGRATION INSTRUCTIONS:",
+        "1. AUTOMATIC BUNDLE WITH INSTALLER:",
+        "   - Copy 'release/customers/" + sanitizedCompany + "/ietm_core_secure.db' to the project root.",
+        "   - Run: npm run build (for Windows) or npm run dist:mac (for macOS).",
+        "   - The installer will automatically embed the client's credentials.",
+        "   - When installed on the client machine, it will start with 0 default manuals.",
+        "",
+        "2. MANUAL IMPORT BY OPERATOR / CLIENT:",
+        "   - Provide the encrypted .ietm packages (e.g. SSS_DEFENCE_G72_SMG_SECURE.ietm).",
+        "   - In the application, the client logs in, clicks 'Import Manual', and enters their passkey.",
+        "   - The manual is imported exclusively into that operator's library.",
+        "",
+        "3. PASSWORD MODIFICATION POLICY:",
+        "   - Client users can change their initial password at any time by clicking their",
+        "     username in the top header and selecting 'Change Password'.",
+        "================================================================================"
+      ].filter(Boolean).join("\n");
+      fs.writeFileSync(receiptPath, receiptText, "utf8");
 
       return {
         success: true,
         path: targetDbPath,
         directory: outDir,
         company: sanitizedCompany,
-        message: `Deployment package created at release/customers/${sanitizedCompany}/`,
+        message: `Client release generated at release/customers/${sanitizedCompany}/ with 0 manuals and automated credentials.`,
       };
     } catch (err) {
       return { success: false, message: err.message };
@@ -624,13 +702,22 @@ app.whenReady().then(() => {
 
   // --- MANUAL CRUD ---
   ipcMain.handle("ietm:get-manuals", (e, authData) => {
-    // JSG 0852 Level-4 Role Access: Admins and Superadmins see all manuals.
-    // Operators and Maintainers see all authorized defense publications (Unclassified & Restricted).
+    // JSG 0852 Level-4 Role Access:
+    // Superadmin and Admin have master oversight over all publications in the system.
     if (authData?.role === "admin" || authData?.role === "superadmin") {
       return db.prepare("SELECT * FROM manuals ORDER BY id DESC").all();
-    } else {
-      return db.prepare("SELECT * FROM manuals WHERE security_classification != 'SECRET' OR owner_id = ? OR owner_id IS NULL ORDER BY id DESC").all(authData?.userId || 0);
     }
+
+    // Strict Operator Silo (Class 4 Specification):
+    // Operators and field users ONLY see publications explicitly imported by them or assigned to their account.
+    const userId = authData?.userId;
+    if (!userId) return [];
+
+    return db
+      .prepare(
+        "SELECT * FROM manuals WHERE owner_id = ? AND security_classification != 'SECRET' ORDER BY id DESC"
+      )
+      .all(userId);
   });
 
   // UPDATED: Now accepts full Level 4 Metadata
@@ -754,37 +841,38 @@ app.whenReady().then(() => {
 
   ipcMain.handle("ietm:delete-manual", (e, id) => {
     try {
-      db.transaction(() => {
-        db.pragma("foreign_keys = OFF");
+      db.pragma("foreign_keys = OFF");
+      try {
+        db.transaction(() => {
+          // Find all modules belonging to this manual
+          const mods = db.prepare("SELECT id FROM modules WHERE manual_id = ?").all(id);
+          const modIds = mods.map((m) => m.id);
 
-        // Find all modules belonging to this manual
-        const mods = db.prepare("SELECT id FROM modules WHERE manual_id = ?").all(id);
-        const modIds = mods.map((m) => m.id);
+          if (modIds.length > 0) {
+            const placeholders = modIds.map(() => "?").join(",");
+            
+            db.prepare(`DELETE FROM parts WHERE module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM media WHERE module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM diagnostics WHERE module_id IN (${placeholders}) OR yes_module_id IN (${placeholders}) OR no_module_id IN (${placeholders})`).run(...modIds, ...modIds, ...modIds);
+            db.prepare(`DELETE FROM bookmarks WHERE module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM hotspots WHERE module_id IN (${placeholders}) OR target_module_id IN (${placeholders})`).run(...modIds, ...modIds);
+            db.prepare(`DELETE FROM module_parts WHERE module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM manual_assets WHERE module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM search_suggestions WHERE target_module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM annotation_replies WHERE annotation_id IN (SELECT id FROM annotations WHERE module_id IN (${placeholders}))`).run(...modIds);
+            db.prepare(`DELETE FROM annotations WHERE module_id IN (${placeholders})`).run(...modIds);
+            db.prepare(`DELETE FROM modules WHERE id IN (${placeholders})`).run(...modIds);
+          }
 
-        if (modIds.length > 0) {
-          const placeholders = modIds.map(() => "?").join(",");
-          
-          db.prepare(`DELETE FROM parts WHERE module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM media WHERE module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM diagnostics WHERE module_id IN (${placeholders}) OR yes_module_id IN (${placeholders}) OR no_module_id IN (${placeholders})`).run(...modIds, ...modIds, ...modIds);
-          db.prepare(`DELETE FROM bookmarks WHERE module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM hotspots WHERE module_id IN (${placeholders}) OR target_module_id IN (${placeholders})`).run(...modIds, ...modIds);
-          db.prepare(`DELETE FROM module_parts WHERE module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM manual_assets WHERE module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM search_suggestions WHERE target_module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM annotation_replies WHERE annotation_id IN (SELECT id FROM annotations WHERE module_id IN (${placeholders}))`).run(...modIds);
-          db.prepare(`DELETE FROM annotations WHERE module_id IN (${placeholders})`).run(...modIds);
-          db.prepare(`DELETE FROM modules WHERE id IN (${placeholders})`).run(...modIds);
-        }
-
-        db.prepare("DELETE FROM glossary WHERE manual_id = ?").run(id);
-        db.prepare("DELETE FROM revisions WHERE manual_id = ?").run(id);
-        db.prepare("DELETE FROM manual_assets WHERE manual_id = ?").run(id);
-        db.prepare("DELETE FROM modules WHERE manual_id = ?").run(id);
-        db.prepare("DELETE FROM manuals WHERE id = ?").run(id);
-
+          db.prepare("DELETE FROM glossary WHERE manual_id = ?").run(id);
+          db.prepare("DELETE FROM revisions WHERE manual_id = ?").run(id);
+          db.prepare("DELETE FROM manual_assets WHERE manual_id = ?").run(id);
+          db.prepare("DELETE FROM modules WHERE manual_id = ?").run(id);
+          db.prepare("DELETE FROM manuals WHERE id = ?").run(id);
+        })();
+      } finally {
         db.pragma("foreign_keys = ON");
-      })();
+      }
       return { success: true };
     } catch (err) {
       console.error("Delete Error:", err);
@@ -814,34 +902,35 @@ app.whenReady().then(() => {
 
   ipcMain.handle("ietm:delete-module", (e, id) => {
     try {
-      db.transaction(() => {
-        db.pragma("foreign_keys = OFF");
+      db.pragma("foreign_keys = OFF");
+      try {
+        db.transaction(() => {
+          const getDescendants = (parentId) => {
+            const children = db.prepare("SELECT id FROM modules WHERE parent_id = ?").all(parentId);
+            let all = [...children.map((c) => c.id)];
+            for (const child of children) {
+              all = all.concat(getDescendants(child.id));
+            }
+            return all;
+          };
+          const allIds = [id, ...getDescendants(id)];
+          const placeholders = allIds.map(() => "?").join(",");
 
-        const getDescendants = (parentId) => {
-          const children = db.prepare("SELECT id FROM modules WHERE parent_id = ?").all(parentId);
-          let all = [...children.map((c) => c.id)];
-          for (const child of children) {
-            all = all.concat(getDescendants(child.id));
-          }
-          return all;
-        };
-        const allIds = [id, ...getDescendants(id)];
-        const placeholders = allIds.map(() => "?").join(",");
-
-        db.prepare(`DELETE FROM parts WHERE module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM media WHERE module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM diagnostics WHERE module_id IN (${placeholders}) OR yes_module_id IN (${placeholders}) OR no_module_id IN (${placeholders})`).run(...allIds, ...allIds, ...allIds);
-        db.prepare(`DELETE FROM bookmarks WHERE module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM hotspots WHERE module_id IN (${placeholders}) OR target_module_id IN (${placeholders})`).run(...allIds, ...allIds);
-        db.prepare(`DELETE FROM module_parts WHERE module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM manual_assets WHERE module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM search_suggestions WHERE target_module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM annotation_replies WHERE annotation_id IN (SELECT id FROM annotations WHERE module_id IN (${placeholders}))`).run(...allIds);
-        db.prepare(`DELETE FROM annotations WHERE module_id IN (${placeholders})`).run(...allIds);
-        db.prepare(`DELETE FROM modules WHERE id IN (${placeholders})`).run(...allIds);
-
+          db.prepare(`DELETE FROM parts WHERE module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM media WHERE module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM diagnostics WHERE module_id IN (${placeholders}) OR yes_module_id IN (${placeholders}) OR no_module_id IN (${placeholders})`).run(...allIds, ...allIds, ...allIds);
+          db.prepare(`DELETE FROM bookmarks WHERE module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM hotspots WHERE module_id IN (${placeholders}) OR target_module_id IN (${placeholders})`).run(...allIds, ...allIds);
+          db.prepare(`DELETE FROM module_parts WHERE module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM manual_assets WHERE module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM search_suggestions WHERE target_module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM annotation_replies WHERE annotation_id IN (SELECT id FROM annotations WHERE module_id IN (${placeholders}))`).run(...allIds);
+          db.prepare(`DELETE FROM annotations WHERE module_id IN (${placeholders})`).run(...allIds);
+          db.prepare(`DELETE FROM modules WHERE id IN (${placeholders})`).run(...allIds);
+        })();
+      } finally {
         db.pragma("foreign_keys = ON");
-      })();
+      }
       return { success: true };
     } catch (err) {
       console.error("Delete Module Error:", err);
@@ -897,11 +986,28 @@ app.whenReady().then(() => {
     let hotspots = [];
     let diagnostics = [];
     let moduleParts = [];
+    let inventory = [];
+    let glossary = [];
+    let revisions = [];
     if (modIds.length > 0) {
       const placeholders = modIds.map(() => "?").join(",");
       hotspots = db.prepare(`SELECT * FROM hotspots WHERE module_id IN (${placeholders})`).all(...modIds);
       diagnostics = db.prepare(`SELECT * FROM diagnostics WHERE module_id IN (${placeholders})`).all(...modIds);
       moduleParts = db.prepare(`SELECT * FROM module_parts WHERE module_id IN (${placeholders})`).all(...modIds);
+
+      // Also bundle referenced master inventory items
+      const invIds = [...new Set(moduleParts.map((mp) => mp.inventory_id).filter(Boolean))];
+      if (invIds.length > 0) {
+        const invPlaceholders = invIds.map(() => "?").join(",");
+        inventory = db.prepare(`SELECT * FROM inventory WHERE id IN (${invPlaceholders})`).all(...invIds);
+      }
+    }
+
+    try {
+      glossary = db.prepare("SELECT * FROM glossary WHERE manual_id = ?").all(manualId);
+      revisions = db.prepare("SELECT * FROM revisions WHERE manual_id = ?").all(manualId);
+    } catch (e) {
+      // Non-critical if tables don't have records
     }
 
     const exportData = {
@@ -910,6 +1016,9 @@ app.whenReady().then(() => {
       hotspots,
       diagnostics,
       moduleParts,
+      inventory,
+      glossary,
+      revisions,
       assets,
       version: "1.0",
       type: "IETM_SECURE_PKG",
@@ -932,7 +1041,7 @@ app.whenReady().then(() => {
   });
 
   // ---------------------------------------------------------
-  // 🟢 LEVEL 4 IMPORT: Unpacks & Rewrites Paths
+  // 🟢 LEVEL 4 IMPORT: Unpacks & Rewrites Paths (Cross-Platform Safe)
   // ---------------------------------------------------------
   ipcMain.handle("ietm:import-manual", async (e, { passkey, userId }) => {
     const { filePaths } = await dialog.showOpenDialog({
@@ -945,171 +1054,235 @@ app.whenReady().then(() => {
     try {
       const data = decryptData(filePaths[0], passkey);
 
-      const insert = db.transaction(() => {
-        // 1. Insert Manual with SILO LOGIC, System ID, and Security Classification
-        const info = db
-          .prepare(`
-            INSERT INTO manuals (
-              owner_id, 
-              title, 
-              description, 
-              version, 
-              weapon_system_id, 
-              publication_date, 
-              security_classification
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-          `)
-          .run(
-            userId || null,
-            data.manual.title,
-            data.manual.description || "",
-            data.manual.version || "1.0",
-            data.manual.weapon_system_id || "UNKNOWN",
-            data.manual.publication_date || new Date().toISOString().split("T")[0],
-            data.manual.security_classification || "UNCLASSIFIED"
+      // Disable foreign keys BEFORE beginning transaction (macOS / Linux / Windows compatibility)
+      db.pragma("foreign_keys = OFF");
+
+      try {
+        const insert = db.transaction(() => {
+          // Validate owner user ID against existing users table to prevent FK mismatch
+          let ownerId = null;
+          if (userId) {
+            const userExists = db.prepare("SELECT id FROM users WHERE id = ?").get(userId);
+            if (userExists) ownerId = userId;
+          }
+
+          // 1. Insert Manual with SILO LOGIC, System ID, and Security Classification
+          const info = db
+            .prepare(`
+              INSERT INTO manuals (
+                owner_id, 
+                title, 
+                description, 
+                version, 
+                weapon_system_id, 
+                publication_date, 
+                security_classification
+              ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            `)
+            .run(
+              ownerId,
+              data.manual.title,
+              data.manual.description || "",
+              data.manual.version || "1.0",
+              data.manual.weapon_system_id || "UNKNOWN",
+              data.manual.publication_date || new Date().toISOString().split("T")[0],
+              data.manual.security_classification || "UNCLASSIFIED"
+            );
+          const newManualId = info.lastInsertRowid;
+
+          // 2. Unpack Assets (If any)
+          const urlMap = {};
+          const assetsDir = path.join(app.getPath("userData"), "assets");
+          if (!fs.existsSync(assetsDir)) fs.mkdirSync(assetsDir, { recursive: true });
+
+          if (data.assets && Array.isArray(data.assets)) {
+            data.assets.forEach((asset) => {
+              const newPath = path.join(assetsDir, asset.fileName);
+              if (!fs.existsSync(newPath)) {
+                fs.writeFileSync(newPath, Buffer.from(asset.data, "base64"));
+              }
+
+              const newAbstractUrl = `ietm://asset/${encodeURIComponent(asset.fileName)}`;
+              urlMap[asset.originalUrl] = newAbstractUrl;
+              urlMap[asset.originalUrl.replace(/^\/+/, "")] = newAbstractUrl;
+              if (asset.originalUrl.includes("/")) {
+                urlMap[asset.originalUrl.split("/").pop()] = newAbstractUrl;
+              }
+              urlMap[asset.fileName] = newAbstractUrl;
+              urlMap[encodeURIComponent(asset.fileName)] = newAbstractUrl;
+            });
+          }
+
+          // 3. Insert Modules & Rewrite Links (Preserving Hierarchy and bg_color)
+          const insertModule = db.prepare(
+            `INSERT INTO modules (manual_id, parent_id, title, node_type, content_html, order_index, bg_color) VALUES (?, ?, ?, ?, ?, ?, ?)`
           );
-        const newManualId = info.lastInsertRowid;
 
-        // 2. Unpack Assets (If any)
-        const urlMap = {};
-        const assetsDir = path.join(app.getPath("userData"), "assets");
-        if (!fs.existsSync(assetsDir)) fs.mkdirSync(assetsDir, { recursive: true });
+          const idMap = {}; // Maps Old Module ID -> New Module ID
+          let remaining = [...data.modules];
+          let iterations = 0;
+          const maxIterations = remaining.length + 5;
 
-        if (data.assets && Array.isArray(data.assets)) {
-          data.assets.forEach((asset) => {
-            const newPath = path.join(assetsDir, asset.fileName);
-            if (!fs.existsSync(newPath)) {
-              fs.writeFileSync(newPath, Buffer.from(asset.data, "base64"));
+          while (remaining.length > 0 && iterations < maxIterations) {
+            iterations++;
+
+            const nextBatch = remaining.filter(
+              (m) => !m.parent_id || idMap[m.parent_id]
+            );
+
+            if (nextBatch.length === 0) {
+              remaining.forEach((m) => {
+                let content = m.content_html || "";
+                Object.keys(urlMap).forEach((oldUrl) => {
+                  content = content.replaceAll(oldUrl, urlMap[oldUrl]);
+                });
+                const info = insertModule.run(newManualId, null, m.title, m.node_type, content, m.order_index || 0, m.bg_color || null);
+                idMap[m.id] = info.lastInsertRowid;
+              });
+              break;
             }
 
-            const newAbstractUrl = `ietm://asset/${encodeURIComponent(asset.fileName)}`;
-            urlMap[asset.originalUrl] = newAbstractUrl;
-            urlMap[asset.originalUrl.replace(/^\/+/, "")] = newAbstractUrl;
-            if (asset.originalUrl.includes("/")) {
-              urlMap[asset.originalUrl.split("/").pop()] = newAbstractUrl;
-            }
-            urlMap[asset.fileName] = newAbstractUrl;
-            urlMap[encodeURIComponent(asset.fileName)] = newAbstractUrl;
-          });
-        }
-
-        // 3. Insert Modules & Rewrite Links (Preserving Hierarchy and bg_color)
-        const insertModule = db.prepare(
-          `INSERT INTO modules (manual_id, parent_id, title, node_type, content_html, order_index, bg_color) VALUES (?, ?, ?, ?, ?, ?, ?)`
-        );
-
-        const idMap = {}; // Maps Old Module ID -> New Module ID
-        let remaining = [...data.modules];
-        let iterations = 0;
-        const maxIterations = remaining.length + 5;
-
-        while (remaining.length > 0 && iterations < maxIterations) {
-          iterations++;
-
-          const nextBatch = remaining.filter(
-            (m) => !m.parent_id || idMap[m.parent_id]
-          );
-
-          if (nextBatch.length === 0) {
-            remaining.forEach((m) => {
+            nextBatch.forEach((m) => {
+              const parentId = m.parent_id ? idMap[m.parent_id] : null;
               let content = m.content_html || "";
+
               Object.keys(urlMap).forEach((oldUrl) => {
                 content = content.replaceAll(oldUrl, urlMap[oldUrl]);
               });
-              const info = insertModule.run(newManualId, null, m.title, m.node_type, content, m.order_index || 0, m.bg_color || null);
+
+              const info = insertModule.run(
+                newManualId,
+                parentId,
+                m.title,
+                m.node_type,
+                content,
+                m.order_index || 0,
+                m.bg_color || null
+              );
               idMap[m.id] = info.lastInsertRowid;
             });
-            break;
+
+            remaining = remaining.filter((m) => !idMap[m.id]);
           }
 
-          nextBatch.forEach((m) => {
-            const parentId = m.parent_id ? idMap[m.parent_id] : null;
-            let content = m.content_html || "";
+          // 3b. Remap internal module references in content_html
+          const updateModContent = db.prepare("UPDATE modules SET content_html = ? WHERE id = ?");
+          const newlyInsertedMods = db.prepare("SELECT id, content_html FROM modules WHERE manual_id = ?").all(newManualId);
+          for (const nm of newlyInsertedMods) {
+            if (!nm.content_html) continue;
+            let updatedContent = nm.content_html;
+            for (const [oldId, newId] of Object.entries(idMap)) {
+              updatedContent = updatedContent
+                .replaceAll(`#mod-${oldId}`, `#mod-${newId}`)
+                .replaceAll(`data-module-id="${oldId}"`, `data-module-id="${newId}"`)
+                .replaceAll(`data-module-id=\\"${oldId}\\"`, `data-module-id=\\"${newId}\\"`)
+                .replaceAll(`jumpToModule(${oldId})`, `jumpToModule(${newId})`);
+            }
+            if (updatedContent !== nm.content_html) {
+              updateModContent.run(updatedContent, nm.id);
+            }
+          }
 
-            Object.keys(urlMap).forEach((oldUrl) => {
-              content = content.replaceAll(oldUrl, urlMap[oldUrl]);
-            });
-
-            const info = insertModule.run(
-              newManualId,
-              parentId,
-              m.title,
-              m.node_type,
-              content,
-              m.order_index || 0,
-              m.bg_color || null
+          // 4. Restore Hotspots
+          if (data.hotspots && Array.isArray(data.hotspots)) {
+            const insertHotspot = db.prepare(
+              `INSERT INTO hotspots (module_id, x, y, width, height, target_module_id, label) VALUES (?, ?, ?, ?, ?, ?, ?)`
             );
-            idMap[m.id] = info.lastInsertRowid;
-          });
-
-          remaining = remaining.filter((m) => !idMap[m.id]);
-        }
-
-        // 3b. Remap internal module references in content_html
-        const updateModContent = db.prepare("UPDATE modules SET content_html = ? WHERE id = ?");
-        const newlyInsertedMods = db.prepare("SELECT id, content_html FROM modules WHERE manual_id = ?").all(newManualId);
-        for (const nm of newlyInsertedMods) {
-          if (!nm.content_html) continue;
-          let updatedContent = nm.content_html;
-          for (const [oldId, newId] of Object.entries(idMap)) {
-            updatedContent = updatedContent
-              .replaceAll(`#mod-${oldId}`, `#mod-${newId}`)
-              .replaceAll(`data-module-id="${oldId}"`, `data-module-id="${newId}"`)
-              .replaceAll(`data-module-id=\\"${oldId}\\"`, `data-module-id=\\"${newId}\\"`)
-              .replaceAll(`jumpToModule(${oldId})`, `jumpToModule(${newId})`);
+            data.hotspots.forEach((h) => {
+              const newModId = idMap[h.module_id];
+              if (newModId) {
+                const newTarget = h.target_module_id ? (idMap[h.target_module_id] || null) : null;
+                insertHotspot.run(newModId, h.x, h.y, h.width, h.height, newTarget, h.label || "");
+              }
+            });
           }
-          if (updatedContent !== nm.content_html) {
-            updateModContent.run(updatedContent, nm.id);
+
+          // 5. Restore Diagnostics
+          if (data.diagnostics && Array.isArray(data.diagnostics)) {
+            const insertDiag = db.prepare(
+              `INSERT INTO diagnostics (module_id, question, yes_module_id, no_module_id) VALUES (?, ?, ?, ?)`
+            );
+            data.diagnostics.forEach((d) => {
+              const newModId = idMap[d.module_id];
+              if (newModId) {
+                const newYes = d.yes_module_id ? (idMap[d.yes_module_id] || null) : null;
+                const newNo = d.no_module_id ? (idMap[d.no_module_id] || null) : null;
+                insertDiag.run(newModId, d.question, newYes, newNo);
+              }
+            });
           }
-        }
 
-        // 4. Restore Hotspots
-        if (data.hotspots && Array.isArray(data.hotspots)) {
-          const insertHotspot = db.prepare(
-            `INSERT INTO hotspots (module_id, x, y, width, height, target_module_id, label) VALUES (?, ?, ?, ?, ?, ?, ?)`
-          );
-          data.hotspots.forEach((h) => {
-            const newModId = idMap[h.module_id];
-            if (newModId) {
-              const newTarget = h.target_module_id ? (idMap[h.target_module_id] || null) : null;
-              insertHotspot.run(newModId, h.x, h.y, h.width, h.height, newTarget, h.label || "");
-            }
-          });
-        }
+          // 6. Restore Master Inventory & Module Parts (FK Safe Mapping)
+          const invIdMap = {};
+          if (data.inventory && Array.isArray(data.inventory)) {
+            const insertInv = db.prepare(
+              `INSERT INTO inventory (part_number, nomenclature, nsn_niin, stock_level, critical_threshold) VALUES (?, ?, ?, ?, ?)`
+            );
+            data.inventory.forEach((inv) => {
+              try {
+                const existing = db.prepare("SELECT id FROM inventory WHERE part_number = ?").get(inv.part_number);
+                if (existing) {
+                  invIdMap[inv.id] = existing.id;
+                } else {
+                  const r = insertInv.run(inv.part_number, inv.nomenclature || "", inv.nsn_niin || "", inv.stock_level || 0, inv.critical_threshold || 5);
+                  invIdMap[inv.id] = r.lastInsertRowid;
+                }
+              } catch (e) {
+                // Ignore duplicate part constraints
+              }
+            });
+          }
 
-        // 5. Restore Diagnostics
-        if (data.diagnostics && Array.isArray(data.diagnostics)) {
-          const insertDiag = db.prepare(
-            `INSERT INTO diagnostics (module_id, question, yes_module_id, no_module_id) VALUES (?, ?, ?, ?)`
-          );
-          data.diagnostics.forEach((d) => {
-            const newModId = idMap[d.module_id];
-            if (newModId) {
-              const newYes = d.yes_module_id ? (idMap[d.yes_module_id] || null) : null;
-              const newNo = d.no_module_id ? (idMap[d.no_module_id] || null) : null;
-              insertDiag.run(newModId, d.question, newYes, newNo);
-            }
-          });
-        }
+          if (data.moduleParts && Array.isArray(data.moduleParts)) {
+            const insertMP = db.prepare(
+              `INSERT INTO module_parts (module_id, inventory_id, quantity_required, reference_designator) VALUES (?, ?, ?, ?)`
+            );
+            data.moduleParts.forEach((mp) => {
+              const newModId = idMap[mp.module_id];
+              if (newModId) {
+                let targetInvId = null;
+                if (mp.inventory_id) {
+                  targetInvId = invIdMap[mp.inventory_id] || null;
+                  if (!targetInvId) {
+                    const exists = db.prepare("SELECT id FROM inventory WHERE id = ?").get(mp.inventory_id);
+                    if (exists) targetInvId = mp.inventory_id;
+                  }
+                }
+                insertMP.run(newModId, targetInvId, mp.quantity_required || 1, mp.reference_designator || "");
+              }
+            });
+          }
 
-        // 6. Restore Module Parts
-        if (data.moduleParts && Array.isArray(data.moduleParts)) {
-          const insertMP = db.prepare(
-            `INSERT INTO module_parts (module_id, inventory_id, quantity_required, reference_designator) VALUES (?, ?, ?, ?)`
-          );
-          data.moduleParts.forEach((mp) => {
-            const newModId = idMap[mp.module_id];
-            if (newModId) {
-              insertMP.run(newModId, mp.inventory_id, mp.quantity_required || 1, mp.reference_designator || "");
-            }
-          });
-        }
-      });
+          // 7. Restore Glossary Terms (if included)
+          if (data.glossary && Array.isArray(data.glossary)) {
+            const insertGloss = db.prepare(
+              `INSERT INTO glossary (manual_id, term, abbreviation, definition, category) VALUES (?, ?, ?, ?, ?)`
+            );
+            data.glossary.forEach((g) => {
+              insertGloss.run(newManualId, g.term, g.abbreviation || "", g.definition || "", g.category || "General");
+            });
+          }
 
-      insert();
+          // 8. Restore Revisions (if included)
+          if (data.revisions && Array.isArray(data.revisions)) {
+            const insertRev = db.prepare(
+              `INSERT INTO revisions (manual_id, ecn_number, revision_code, description, author, status, pdf_path) VALUES (?, ?, ?, ?, ?, ?, ?)`
+            );
+            data.revisions.forEach((r) => {
+              insertRev.run(newManualId, r.ecn_number || "ECN-001", r.revision_code || "1.0", r.description || "", r.author || "OEM", r.status || "APPROVED", r.pdf_path || "");
+            });
+          }
+        });
+
+        insert();
+      } finally {
+        // ALWAYS re-enable foreign keys
+        db.pragma("foreign_keys = ON");
+      }
+
       return { success: true };
     } catch (err) {
-      console.error(err);
+      console.error("Import error:", err);
       return { success: false, message: "Import Failed: " + err.message };
     }
   });

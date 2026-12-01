@@ -552,9 +552,9 @@ export function createIetmServer(port = process.env.PORT || 5000) {
           } else {
             manuals = db
               .prepare(
-                "SELECT * FROM manuals WHERE security_classification != 'SECRET' ORDER BY id DESC",
+                "SELECT * FROM manuals WHERE owner_id = ? AND security_classification != 'SECRET' ORDER BY id DESC",
               )
-              .all();
+              .all(user.id);
           }
           return sendJson(res, 200, manuals);
         } catch (err) {

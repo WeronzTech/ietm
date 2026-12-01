@@ -439,15 +439,21 @@ export default function AdminDashboard({ onSwitchToViewer }) {
   // Routing to Authoring Editor or Logistics
   if (editingManualId) {
     return (
-      <Editor
-        manualId={editingManualId}
-        onBack={() => setEditingManualId(null)}
-      />
+      <div className="h-full w-full min-h-0 flex flex-col overflow-hidden">
+        <Editor
+          manualId={editingManualId}
+          onBack={() => setEditingManualId(null)}
+        />
+      </div>
     );
   }
 
   if (viewLogistics) {
-    return <InventoryManager onBack={() => setViewLogistics(false)} />;
+    return (
+      <div className="h-full w-full min-h-0 flex flex-col overflow-y-auto">
+        <InventoryManager onBack={() => setViewLogistics(false)} />
+      </div>
+    );
   }
 
   // Filtered audits
@@ -465,7 +471,7 @@ export default function AdminDashboard({ onSwitchToViewer }) {
   });
 
   return (
-    <div className="min-h-full bg-vector-bg p-8 text-vector-text space-y-6">
+    <div className="h-full w-full overflow-y-auto bg-vector-bg p-8 text-vector-text space-y-6">
       {/* Top Banner Header */}
       <div className="flex flex-wrap items-center justify-between border-b border-slate-800 pb-5 gap-4">
         <div>
@@ -1782,9 +1788,17 @@ export default function AdminDashboard({ onSwitchToViewer }) {
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1">
-                  Select Manuals to Include
-                </label>
+                <div className="flex justify-between items-center mb-1">
+                  <label className="text-xs font-semibold text-slate-300">
+                    Select Manuals to Include
+                  </label>
+                  <span className="text-[10px] text-emerald-400 font-mono">
+                    {packSelectedManuals.length === 0 ? "Clean Slate: 0 Manuals" : `${packSelectedManuals.length} Selected`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mb-2">
+                  Leave all unchecked to generate a clean client delivery database with 0 manuals. The client will import manuals on their end using encrypted .ietm packages.
+                </p>
                 <div className="max-h-32 overflow-y-auto space-y-1.5 bg-slate-950/80 p-2.5 rounded-lg border border-slate-800 text-xs">
                   {manuals.map((m) => (
                     <label

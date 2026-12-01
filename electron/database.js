@@ -12,13 +12,6 @@ import { fileURLToPath } from "node:url";
 import process from "node:process";
 import bcrypt from "bcryptjs";
 
-try {
-  const dotenv = await import("dotenv");
-  (dotenv.default?.config || dotenv.config)?.();
-} catch (e) {
-  // Dotenv not present or unnecessary in production bundle
-}
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -438,6 +431,49 @@ export function initDb() {
         "INSERT INTO users (username, password, role, access_level, unit_code) VALUES (?, ?, ?, ?, ?)"
       ).run(acc.username, hash, acc.role, acc.level, acc.unit);
     }
+  }
+
+  // Automated Client Provisioning (from client-provision.json if present in resources / app bundle)
+  try {
+    const candidateProvisionFiles = [
+      path.join(process.resourcesPath || "", "client-provision.json"),
+      path.join(process.resourcesPath || "", "app.asar.unpacked", "client-provision.json"),
+      path.join(process.resourcesPath || "", "app", "client-provision.json"),
+      path.join(electronApp?.getAppPath ? electronApp.getAppPath() : "", "client-provision.json"),
+      path.join(process.cwd(), "client-provision.json"),
+    ];
+
+    for (const pFile of candidateProvisionFiles) {
+      if (pFile && fs.existsSync(pFile)) {
+        console.log(`[IETM Provision] Checking client provisioning file at: ${pFile}`);
+        const raw = fs.readFileSync(pFile, "utf8");
+        const provisionData = JSON.parse(raw);
+        if (provisionData.users && Array.isArray(provisionData.users)) {
+          const checkUser = db.prepare("SELECT id FROM users WHERE username = ?");
+          const insertUser = db.prepare(
+            "INSERT INTO users (username, password, role, access_level, unit_code) VALUES (?, ?, ?, ?, ?)"
+          );
+          for (const u of provisionData.users) {
+            if (!u.username || !u.password) continue;
+            const existing = checkUser.get(u.username.trim());
+            if (!existing) {
+              const hash = bcrypt.hashSync(u.password.trim(), 10);
+              insertUser.run(
+                u.username.trim(),
+                hash,
+                u.role || "operator",
+                u.access_level || (u.role === "admin" ? 3 : 1),
+                u.unit_code || provisionData.company || "CLIENT-UNIT"
+              );
+              console.log(`[IETM Provision] Automatically provisioned user "${u.username}" for ${provisionData.company}`);
+            }
+          }
+        }
+        break;
+      }
+    }
+  } catch (err) {
+    console.error("[IETM Provision] Error processing client-provision.json:", err);
   }
 
   // Schema migrations for existing databases
