@@ -17,9 +17,12 @@ const __dirname = path.dirname(__filename);
 
 const isDev = process.env.NODE_ENV === "development" || process.env.VITE_APP_NODE_ENV === "development" || !electronApp;
 
-// Define DB location
+// Define DB location (supports IETM_DB_PATH override for isolated testing)
 let dbPath;
-if (isDev || !electronApp?.getPath) {
+if (process.env.IETM_DB_PATH) {
+  dbPath = path.resolve(process.env.IETM_DB_PATH);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+} else if (isDev || !electronApp?.getPath) {
   dbPath = path.join(process.cwd(), "ietm_core_secure.db");
 } else {
   const userDbPath = path.join(electronApp.getPath("userData"), "ietm_core_secure.db");
@@ -47,6 +50,7 @@ if (isDev || !electronApp?.getPath) {
   dbPath = userDbPath;
 }
 
+export { dbPath };
 export const db = new Database(dbPath);
 
 // SECURITY: Encryption Logic
@@ -54,9 +58,11 @@ const DB_KEY = "SECRET-MILITARY-KEY-CHANGE-THIS";
 db.pragma(`cipher='sqlcipher'`);
 db.pragma(`key='${DB_KEY}'`);
 
-// Verify encryption
+// Verify encryption & configure concurrent access pragmas
 try {
   db.prepare("SELECT count(*) FROM sqlite_master").get();
+  db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 5000");
 } catch (e) {
   console.error("CRITICAL: Database key mismatch or corruption.");
   if (electronApp?.quit) electronApp.quit(); else process.exit(1);
@@ -435,13 +441,15 @@ export function initDb() {
 
   // Automated Client Provisioning (from client-provision.json if present in resources / app bundle)
   try {
-    const candidateProvisionFiles = [
-      path.join(process.resourcesPath || "", "client-provision.json"),
-      path.join(process.resourcesPath || "", "app.asar.unpacked", "client-provision.json"),
-      path.join(process.resourcesPath || "", "app", "client-provision.json"),
-      path.join(electronApp?.getAppPath ? electronApp.getAppPath() : "", "client-provision.json"),
-      path.join(process.cwd(), "client-provision.json"),
-    ];
+    const candidateProvisionFiles = process.env.IETM_PROVISION_PATH
+      ? [path.resolve(process.env.IETM_PROVISION_PATH)]
+      : [
+          path.join(process.resourcesPath || "", "client-provision.json"),
+          path.join(process.resourcesPath || "", "app.asar.unpacked", "client-provision.json"),
+          path.join(process.resourcesPath || "", "app", "client-provision.json"),
+          path.join(electronApp?.getAppPath ? electronApp.getAppPath() : "", "client-provision.json"),
+          ...(process.env.IETM_SKIP_CWD_PROVISION === "1" ? [] : [path.join(process.cwd(), "client-provision.json")]),
+        ];
 
     for (const pFile of candidateProvisionFiles) {
       if (pFile && fs.existsSync(pFile)) {

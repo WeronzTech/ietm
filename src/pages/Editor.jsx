@@ -3,6 +3,12 @@ import JoditEditor from "jodit-react";
 import toast from "react-hot-toast";
 import TreeView from "../components/Sidebar/TreeView";
 import {
+  extractMetaBg,
+  stripMetaBg,
+  ensureMetaBg,
+  isLightColor,
+} from "../utils/editorHelpers";
+import {
   MapPin,
   Crosshair,
   Target,
@@ -127,45 +133,6 @@ export default function Editor({ manualId, onBack }) {
     } catch (e) {
       toast.error("Failed to upload drawing");
     }
-  };
-
-  // Dual-persistence helpers
-  const extractMetaBg = (html) => {
-    if (!html) return null;
-    const m = html.match(/<!-- ietm-page-bg:\s*(#[A-Fa-f0-9]{3,8}) -->/);
-    return m ? m[1] : null;
-  };
-
-  const stripMetaBg = (html) => {
-    if (!html) return "";
-    return html.replace(/<!-- ietm-page-bg:\s*#[A-Fa-f0-9]{3,8}\s*-->\n?/g, "");
-  };
-
-  const ensureMetaBg = (html, bg) => {
-    if (!html && !bg) return html || "";
-    const clean = stripMetaBg(html || "");
-    if (bg) {
-      return `<!-- ietm-page-bg: ${bg} -->\n` + clean;
-    }
-    return clean;
-  };
-
-  const isLightColor = (hex) => {
-    if (!hex) return false;
-    const cleanHex = hex.replace("#", "");
-    if (cleanHex.length === 3) {
-      const r = parseInt(cleanHex[0] + cleanHex[0], 16);
-      const g = parseInt(cleanHex[1] + cleanHex[1], 16);
-      const b = parseInt(cleanHex[2] + cleanHex[2], 16);
-      return (r * 299 + g * 587 + b * 114) / 1000 > 155;
-    }
-    if (cleanHex.length === 6) {
-      const r = parseInt(cleanHex.slice(0, 2), 16);
-      const g = parseInt(cleanHex.slice(2, 4), 16);
-      const b = parseInt(cleanHex.slice(4, 6), 16);
-      return (r * 299 + g * 587 + b * 114) / 1000 > 155;
-    }
-    return false;
   };
 
   const isLight = isLightColor(bgColor);

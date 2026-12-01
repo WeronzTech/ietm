@@ -6,10 +6,20 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { db, initDb } from "./database.js";
 import { encryptData, decryptData } from "./crypto.js";
 import bcrypt from "bcryptjs";
+import {
+  stripScriptTags,
+  sanitizeStaticPath,
+  buildModuleTree,
+  isAdminRole,
+  extractSearchSnippet,
+  deleteManualCascade,
+  deleteModuleCascade,
+} from "./helpers.js";
 
 // Ensure DB is initialized
 initDb();
@@ -44,19 +54,28 @@ const MIME_TYPES = {
 function parseBody(req) {
   return new Promise((resolve) => {
     let body = "";
+    let settled = false;
+    const finish = (val) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
     req.on("data", (chunk) => {
       body += chunk;
       // Safety limit: 50MB
       if (body.length > 50 * 1024 * 1024) {
         req.destroy();
+        finish({});
       }
     });
+    req.on("error", () => finish({}));
     req.on("end", () => {
-      if (!body) return resolve({});
+      if (!body) return finish({});
       try {
-        resolve(JSON.parse(body));
+        finish(JSON.parse(body));
       } catch (e) {
-        resolve({});
+        finish({});
       }
     });
   });
@@ -101,7 +120,8 @@ function authenticateUser(req) {
 }
 
 // Create HTTP server
-export function createIetmServer(port = process.env.PORT || 5000) {
+export function createIetmServer(port = process.env.PORT || 5000, options = {}) {
+  const effectivePublicPath = options.publicPath || publicPath;
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(
       req.url,
@@ -201,7 +221,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
           db.prepare(
             "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?",
           ).run(userRec.id);
-          const sessionToken = `SES-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const sessionToken = `SES-${crypto.randomUUID()}`;
 
           db.prepare(
             "UPDATE user_sessions SET is_active = 0 WHERE user_id = ?",
@@ -545,7 +565,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
       if (pathname === "/api/ietm/manuals" && method === "GET") {
         try {
           let manuals;
-          if (user.role === "admin" || user.role === "superadmin") {
+          if (isAdminRole(user.role)) {
             manuals = db
               .prepare("SELECT * FROM manuals ORDER BY id DESC")
               .all();
@@ -554,7 +574,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
               .prepare(
                 "SELECT * FROM manuals WHERE owner_id = ? AND security_classification != 'SECRET' ORDER BY id DESC",
               )
-              .all(user.id);
+              .all(user.user_id);
           }
           return sendJson(res, 200, manuals);
         } catch (err) {
@@ -599,6 +619,89 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         }
       }
 
+      if (pathname.startsWith("/api/ietm/manuals/") && method === "DELETE") {
+        if (!isAdminRole(user.role)) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Forbidden: Admin role required.",
+          });
+        }
+        const manualId = parseInt(pathname.replace("/api/ietm/manuals/", ""));
+        try {
+          deleteManualCascade(db, manualId);
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname === "/api/ietm/modules" && method === "POST") {
+        if (user.access_level < 3) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Author role required.",
+          });
+        }
+        const { manualId, parentId, title, type, content, bgColor, orderIndex } =
+          await parseBody(req);
+        try {
+          const info = db
+            .prepare(
+              "INSERT INTO modules (manual_id, parent_id, title, node_type, content_html, order_index, bg_color) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+              manualId,
+              parentId || null,
+              title,
+              type || "procedure",
+              content || "",
+              orderIndex || 0,
+              bgColor || null,
+            );
+          return sendJson(res, 200, {
+            success: true,
+            id: info.lastInsertRowid,
+          });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname.startsWith("/api/ietm/modules/") && method === "PUT") {
+        if (user.access_level < 3) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Author role required.",
+          });
+        }
+        const id = parseInt(pathname.replace("/api/ietm/modules/", ""));
+        const { title, content, type, bgColor } = await parseBody(req);
+        try {
+          db.prepare(
+            "UPDATE modules SET title = ?, content_html = ?, node_type = ?, bg_color = ? WHERE id = ?",
+          ).run(title, content || "", type || "procedure", bgColor || null, id);
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname.startsWith("/api/ietm/modules/") && method === "DELETE") {
+        if (user.access_level < 3) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Author role required.",
+          });
+        }
+        const id = parseInt(pathname.replace("/api/ietm/modules/", ""));
+        try {
+          deleteModuleCascade(db, id);
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
       if (pathname.startsWith("/api/ietm/tree/") && method === "GET") {
         const manualId = parseInt(pathname.replace("/api/ietm/tree/", ""));
         try {
@@ -607,19 +710,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
               "SELECT * FROM modules WHERE manual_id = ? ORDER BY order_index ASC",
             )
             .all(manualId);
-          const map = {};
-          const tree = [];
-          rows.forEach((r) => {
-            map[r.id] = { ...r, children: [] };
-          });
-          rows.forEach((r) => {
-            if (r.parent_id && map[r.parent_id]) {
-              map[r.parent_id].children.push(map[r.id]);
-            } else {
-              tree.push(map[r.id]);
-            }
-          });
-          return sendJson(res, 200, tree);
+          return sendJson(res, 200, buildModuleTree(rows));
         } catch (err) {
           return sendJson(res, 500, { success: false, message: err.message });
         }
@@ -816,10 +907,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         const { moduleId, text, isPrivate } = await parseBody(req);
         try {
           // XSS defense: strip script tags
-          const cleanText = String(text).replace(
-            /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi,
-            "",
-          );
+          const cleanText = stripScriptTags(text);
           const info = db
             .prepare(
               "INSERT INTO annotations (module_id, user_id, text, is_private, status) VALUES (?, ?, ?, ?, 'pending')",
@@ -837,10 +925,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
       if (pathname === "/api/ietm/annotations/reply" && method === "POST") {
         const { annotationId, replyText } = await parseBody(req);
         try {
-          const clean = String(replyText).replace(
-            /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi,
-            "",
-          );
+          const clean = stripScriptTags(replyText);
           const info = db
             .prepare(
               "INSERT INTO annotation_replies (annotation_id, user_id, reply_text) VALUES (?, ?, ?)",
@@ -874,6 +959,24 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         }
       }
 
+      if (pathname.startsWith("/api/ietm/annotations/") && method === "DELETE") {
+        const annId = parseInt(pathname.replace("/api/ietm/annotations/", ""));
+        try {
+          const existing = db.prepare("SELECT user_id FROM annotations WHERE id = ?").get(annId);
+          if (!existing) {
+            return sendJson(res, 404, { success: false, message: "Annotation not found" });
+          }
+          if (!isAdminRole(user.role) && existing.user_id !== user.user_id) {
+            return sendJson(res, 403, { success: false, message: "Forbidden" });
+          }
+          db.prepare("DELETE FROM annotation_replies WHERE annotation_id = ?").run(annId);
+          db.prepare("DELETE FROM annotations WHERE id = ?").run(annId);
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
       // 9. Search & Suggestions
       if (pathname === "/api/ietm/search" && method === "POST") {
         const { query, category, sortBy } = await parseBody(req);
@@ -898,8 +1001,7 @@ export function createIetmServer(port = process.env.PORT || 5000) {
             .prepare(sql)
             .all(...params)
             .map((r) => {
-              const cleanHtml = (r.content_html || "").replace(/<[^>]*>/g, " ");
-              const snippet = cleanHtml.slice(0, 160) + "...";
+              const snippet = extractSearchSnippet(r.content_html, query);
               return { ...r, snippet, content_html: undefined };
             });
           return sendJson(res, 200, results);
@@ -963,6 +1065,71 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         }
       }
 
+      if (pathname === "/api/ietm/search-history" && method === "POST") {
+        const { query, filters } = await parseBody(req);
+        try {
+          if (!query) return sendJson(res, 400, { success: false });
+          db.prepare("INSERT INTO search_history (user_id, query, filters_json) VALUES (?, ?, ?)").run(
+            user.user_id,
+            query,
+            JSON.stringify(filters || {}),
+          );
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname.startsWith("/api/ietm/search-history/") && method === "GET") {
+        const reqUserId = parseInt(pathname.replace("/api/ietm/search-history/", "")) || user.user_id;
+        try {
+          const rows = db
+            .prepare("SELECT * FROM search_history WHERE user_id = ? ORDER BY timestamp DESC LIMIT 20")
+            .all(reqUserId);
+          return sendJson(res, 200, rows);
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname.startsWith("/api/ietm/search-history/") && method === "DELETE") {
+        const reqUserId = parseInt(pathname.replace("/api/ietm/search-history/", "")) || user.user_id;
+        try {
+          db.prepare("DELETE FROM search_history WHERE user_id = ?").run(reqUserId);
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname === "/api/ietm/search-pdf" && method === "POST") {
+        const { keyword, manualId } = await parseBody(req);
+        try {
+          let sql = `
+            SELECT ma.*, man.title as manual_title
+            FROM manual_assets ma
+            LEFT JOIN manuals man ON ma.manual_id = man.id
+            WHERE ma.asset_type = 'pdf_manual' AND (ma.title LIKE ? OR ma.file_path LIKE ?)
+          `;
+          const params = [`%${keyword || ""}%`, `%${keyword || ""}%`];
+          if (manualId) {
+            sql += " AND ma.manual_id = ?";
+            params.push(manualId);
+          }
+          const pdfAssets = db.prepare(sql).all(...params);
+          const modSql = manualId
+            ? "SELECT id, manual_id, title FROM modules WHERE manual_id = ? AND (title LIKE ? OR content_html LIKE ?) LIMIT 20"
+            : "SELECT id, manual_id, title FROM modules WHERE (title LIKE ? OR content_html LIKE ?) LIMIT 20";
+          const modParams = manualId
+            ? [manualId, `%${keyword || ""}%`, `%${keyword || ""}%`]
+            : [`%${keyword || ""}%`, `%${keyword || ""}%`];
+          const matchingTopics = db.prepare(modSql).all(...modParams);
+          return sendJson(res, 200, { pdfAssets, matchingTopics });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
       // 10. Manual Assets (Drawings, PDFs, Videos, 3D)
       if (pathname === "/api/ietm/assets" && method === "GET") {
         const manualId = parseInt(
@@ -1017,6 +1184,22 @@ export function createIetmServer(port = process.env.PORT || 5000) {
             success: true,
             id: info.lastInsertRowid,
           });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname.startsWith("/api/ietm/assets/") && method === "DELETE") {
+        if (user.access_level < 3) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Author role required",
+          });
+        }
+        const assetId = parseInt(pathname.replace("/api/ietm/assets/", ""));
+        try {
+          db.prepare("DELETE FROM manual_assets WHERE id = ?").run(assetId);
+          return sendJson(res, 200, { success: true });
         } catch (err) {
           return sendJson(res, 500, { success: false, message: err.message });
         }
@@ -1206,7 +1389,62 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         }
       }
 
-      // 15. Logistics & IPB Module Parts
+      // 15. Logistics & IPB Inventory & Module Parts
+      if (pathname === "/api/ietm/inventory" && method === "GET") {
+        try {
+          const rows = db.prepare("SELECT * FROM inventory").all();
+          return sendJson(res, 200, rows);
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname === "/api/ietm/inventory" && method === "POST") {
+        if (user.access_level < 2) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Maintainer or Admin role required",
+          });
+        }
+        const { partNo, nomenclature, nsn, stock, threshold } = await parseBody(req);
+        try {
+          const info = db
+            .prepare(
+              "INSERT INTO inventory (part_number, nomenclature, nsn_niin, stock_level, critical_threshold) VALUES (?, ?, ?, ?, ?)",
+            )
+            .run(partNo, nomenclature, nsn || "", stock || 0, threshold || 5);
+          return sendJson(res, 200, { success: true, id: info.lastInsertRowid });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, message: err.message });
+        }
+      }
+
+      if (pathname === "/api/ietm/module-parts" && method === "POST") {
+        if (user.access_level < 3) {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Author role required",
+          });
+        }
+        const { moduleId, mappedParts } = await parseBody(req);
+        try {
+          db.prepare("DELETE FROM module_parts WHERE module_id = ?").run(moduleId);
+          const insert = db.prepare(
+            "INSERT INTO module_parts (module_id, inventory_id, reference_designator) VALUES (?, ?, ?)",
+          );
+          if (Array.isArray(mappedParts)) {
+            db.transaction(() => {
+              for (const p of mappedParts) {
+                insert.run(moduleId, p.inventory_id, p.reference_designator || "");
+              }
+            })();
+          }
+          return sendJson(res, 200, { success: true });
+        } catch (err) {
+          return sendJson(res, 500, { success: false, message: err.message });
+        }
+      }
+
       if (pathname.startsWith("/api/ietm/module-parts/") && method === "GET") {
         const moduleId = parseInt(
           pathname.replace("/api/ietm/module-parts/", ""),
@@ -1306,6 +1544,29 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         }
       }
 
+      // 17. Desktop-Dialog Operations Notice (for LAN API parity with src/api.js)
+      if (
+        (pathname === "/api/ietm/backup" ||
+          pathname === "/api/ietm/restore" ||
+          pathname === "/api/ietm/export" ||
+          pathname === "/api/ietm/import" ||
+          pathname === "/api/ietm/generate-customer-package") &&
+        method === "POST"
+      ) {
+        if (!isAdminRole(user.role) && pathname !== "/api/ietm/import") {
+          return sendJson(res, 403, {
+            success: false,
+            message: "Forbidden: Admin role required.",
+          });
+        }
+        return sendJson(res, 501, {
+          success: false,
+          desktopOnly: true,
+          message:
+            "Encrypted file dialogs require the Electron Desktop client.",
+        });
+      }
+
       return sendJson(res, 404, {
         success: false,
         message: `API route not found: ${method} ${pathname}`,
@@ -1314,12 +1575,10 @@ export function createIetmServer(port = process.env.PORT || 5000) {
 
     // --- STATIC ASSET SERVING ---
     // Security check: Path traversal prevention
-    const safePath = path
-      .normalize(decodeURIComponent(pathname))
-      .replace(/^(\.\.[\/\\])+/, "");
+    const safePath = sanitizeStaticPath(pathname);
 
     // Check if asset exists in public or dist
-    let filePath = path.join(publicPath, safePath);
+    let filePath = path.join(effectivePublicPath, safePath);
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       filePath = path.join(distPath, safePath);
     }
@@ -1343,8 +1602,13 @@ export function createIetmServer(port = process.env.PORT || 5000) {
         const range = req.headers.range;
         if (range) {
           const parts = range.replace(/bytes=/, "").split("-");
-          const start = parseInt(parts[0], 10);
-          const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+          const start = Math.max(0, parseInt(parts[0], 10) || 0);
+          const requestedEnd = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+          const end = Math.min(stat.size - 1, Number.isNaN(requestedEnd) ? stat.size - 1 : requestedEnd);
+          if (start > end || start >= stat.size) {
+            res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
+            return res.end();
+          }
           const chunksize = end - start + 1;
           const fileStream = fs.createReadStream(filePath, { start, end });
           res.writeHead(206, {

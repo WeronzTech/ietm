@@ -38,6 +38,8 @@ contextBridge.exposeInMainWorld("api", {
   saveDiagnostic: (data) => ipcRenderer.invoke("ietm:save-diagnostic", data),
   getDiagnostic: (moduleId) =>
     ipcRenderer.invoke("ietm:get-diagnostic", moduleId),
+  getTroubleshootNode: (data) =>
+    ipcRenderer.invoke("ietm:get-troubleshoot-node", data),
 
   // Logistics & Supply
   getInventory: () => ipcRenderer.invoke("ietm:get-inventory"),

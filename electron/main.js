@@ -3,12 +3,22 @@ import electron from "electron";
 const { app, BrowserWindow, ipcMain, dialog, protocol, net } = electron;
 import path from "node:path";
 import fs from "node:fs";
+import Database from "better-sqlite3-multiple-ciphers";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Buffer } from "node:buffer";
 import process from "node:process";
-import { db, initDb } from "./database.js";
+import { db, dbPath, initDb } from "./database.js";
 import { encryptData, decryptData } from "./crypto.js";
 import { createIetmServer } from "./server.js"; // Ensure this file exists
+import {
+  extractAssetUrls,
+  rewriteAssetUrls,
+  remapModuleLinks,
+  buildModuleTree,
+  isAdminRole,
+  deleteManualCascade,
+  deleteModuleCascade,
+} from "./helpers.js";
 import bcrypt from "bcryptjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -29,29 +39,6 @@ protocol.registerSchemesAsPrivileged([
     },
   },
 ]);
-
-function extractAssetUrls(html) {
-  if (!html) return [];
-  const urls = new Set();
-  const srcRegex = /(?:src|href)=["']([^"']+)["']/gi;
-  let match;
-  while ((match = srcRegex.exec(html)) !== null) {
-    const u = match[1];
-    if (
-      u.startsWith("ietm://") ||
-      /\.(png|jpe?g|gif|svg|webp|mp4|webm|pdf)(\?.*)?$/i.test(u) ||
-      u.includes("/assets/") ||
-      u.includes("/ak47/")
-    ) {
-      urls.add(u);
-    }
-  }
-  const ietmRegex = /ietm:\/\/[^\s"'<>]+/gi;
-  while ((match = ietmRegex.exec(html)) !== null) {
-    urls.add(match[0]);
-  }
-  return Array.from(urls);
-}
 
 function resolveAssetPath(url) {
   if (!url) return null;
@@ -115,9 +102,11 @@ function resolveAssetPath(url) {
 }
 
 function createWindow() {
+  const isHeadless = process.env.IETM_HEADLESS === "1";
   const win = new BrowserWindow({
     width: 1280,
     height: 800,
+    show: !isHeadless,
     webPreferences: {
       preload: path.join(__dirname, "preload.mjs"), // Points to .mjs
       contextIsolation: true,
@@ -128,7 +117,7 @@ function createWindow() {
 
   if (process.env.NODE_ENV === "development") {
     win.loadURL("http://localhost:5173");
-    win.webContents.openDevTools();
+    if (!isHeadless) win.webContents.openDevTools();
   } else {
     win.loadFile(path.join(__dirname, "../dist/index.html"));
   }
@@ -136,7 +125,11 @@ function createWindow() {
 
 app.whenReady().then(() => {
   createWindow();
-  try { createIetmServer(process.env.PORT || 5000); } catch (e) { console.error("LAN Server error:", e.message); }
+  const lanPort =
+    process.env.IETM_LAN_PORT !== undefined
+      ? Number(process.env.IETM_LAN_PORT)
+      : process.env.PORT || 5000;
+  try { createIetmServer(lanPort); } catch (e) { console.error("LAN Server error:", e.message); }
 
   protocol.handle("ietm", (request) => {
     const urlStr = request.url;
@@ -534,16 +527,22 @@ app.whenReady().then(() => {
   }) => {
     try {
       const sanitizedCompany = (companyName || "CUSTOMER").trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-      const outDir = path.join(process.cwd(), "release", "customers", sanitizedCompany);
+      const releaseBase = process.env.IETM_RELEASE_DIR || path.join(process.cwd(), "release");
+      const outDir = path.join(releaseBase, "customers", sanitizedCompany);
       if (!fs.existsSync(outDir)) {
         fs.mkdirSync(outDir, { recursive: true });
       }
       const targetDbPath = path.join(outDir, "ietm_core_secure.db");
 
+      // Checkpoint WAL before copying active database
+      try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch (e) {}
+
       // Locate active source database
-      const srcDbPath = fs.existsSync(path.join(process.cwd(), "ietm_core_secure.db"))
-        ? path.join(process.cwd(), "ietm_core_secure.db")
-        : path.join(app.getPath("userData"), "ietm_core_secure.db");
+      const srcDbPath = process.env.IETM_DB_PATH
+        ? path.resolve(process.env.IETM_DB_PATH)
+        : fs.existsSync(path.join(process.cwd(), "ietm_core_secure.db"))
+          ? path.join(process.cwd(), "ietm_core_secure.db")
+          : dbPath;
 
       if (!fs.existsSync(srcDbPath)) {
         return { success: false, message: "Source database not found." };
@@ -689,7 +688,10 @@ app.whenReady().then(() => {
     if (!filePath) return { success: false, message: "Cancelled" };
 
     try {
-      const dbSrcPath = path.join(app.getPath("userData"), "ietm_core_secure.db");
+      try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch (e) {}
+      const dbSrcPath = process.env.IETM_DB_PATH
+        ? path.resolve(process.env.IETM_DB_PATH)
+        : dbPath;
       if (fs.existsSync(dbSrcPath)) {
         fs.copyFileSync(dbSrcPath, filePath);
         return { success: true, path: filePath };
@@ -704,7 +706,7 @@ app.whenReady().then(() => {
   ipcMain.handle("ietm:get-manuals", (e, authData) => {
     // JSG 0852 Level-4 Role Access:
     // Superadmin and Admin have master oversight over all publications in the system.
-    if (authData?.role === "admin" || authData?.role === "superadmin") {
+    if (isAdminRole(authData?.role)) {
       return db.prepare("SELECT * FROM manuals ORDER BY id DESC").all();
     }
 
@@ -841,38 +843,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle("ietm:delete-manual", (e, id) => {
     try {
-      db.pragma("foreign_keys = OFF");
-      try {
-        db.transaction(() => {
-          // Find all modules belonging to this manual
-          const mods = db.prepare("SELECT id FROM modules WHERE manual_id = ?").all(id);
-          const modIds = mods.map((m) => m.id);
-
-          if (modIds.length > 0) {
-            const placeholders = modIds.map(() => "?").join(",");
-            
-            db.prepare(`DELETE FROM parts WHERE module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM media WHERE module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM diagnostics WHERE module_id IN (${placeholders}) OR yes_module_id IN (${placeholders}) OR no_module_id IN (${placeholders})`).run(...modIds, ...modIds, ...modIds);
-            db.prepare(`DELETE FROM bookmarks WHERE module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM hotspots WHERE module_id IN (${placeholders}) OR target_module_id IN (${placeholders})`).run(...modIds, ...modIds);
-            db.prepare(`DELETE FROM module_parts WHERE module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM manual_assets WHERE module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM search_suggestions WHERE target_module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM annotation_replies WHERE annotation_id IN (SELECT id FROM annotations WHERE module_id IN (${placeholders}))`).run(...modIds);
-            db.prepare(`DELETE FROM annotations WHERE module_id IN (${placeholders})`).run(...modIds);
-            db.prepare(`DELETE FROM modules WHERE id IN (${placeholders})`).run(...modIds);
-          }
-
-          db.prepare("DELETE FROM glossary WHERE manual_id = ?").run(id);
-          db.prepare("DELETE FROM revisions WHERE manual_id = ?").run(id);
-          db.prepare("DELETE FROM manual_assets WHERE manual_id = ?").run(id);
-          db.prepare("DELETE FROM modules WHERE manual_id = ?").run(id);
-          db.prepare("DELETE FROM manuals WHERE id = ?").run(id);
-        })();
-      } finally {
-        db.pragma("foreign_keys = ON");
-      }
+      deleteManualCascade(db, id);
       return { success: true };
     } catch (err) {
       console.error("Delete Error:", err);
@@ -902,35 +873,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle("ietm:delete-module", (e, id) => {
     try {
-      db.pragma("foreign_keys = OFF");
-      try {
-        db.transaction(() => {
-          const getDescendants = (parentId) => {
-            const children = db.prepare("SELECT id FROM modules WHERE parent_id = ?").all(parentId);
-            let all = [...children.map((c) => c.id)];
-            for (const child of children) {
-              all = all.concat(getDescendants(child.id));
-            }
-            return all;
-          };
-          const allIds = [id, ...getDescendants(id)];
-          const placeholders = allIds.map(() => "?").join(",");
-
-          db.prepare(`DELETE FROM parts WHERE module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM media WHERE module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM diagnostics WHERE module_id IN (${placeholders}) OR yes_module_id IN (${placeholders}) OR no_module_id IN (${placeholders})`).run(...allIds, ...allIds, ...allIds);
-          db.prepare(`DELETE FROM bookmarks WHERE module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM hotspots WHERE module_id IN (${placeholders}) OR target_module_id IN (${placeholders})`).run(...allIds, ...allIds);
-          db.prepare(`DELETE FROM module_parts WHERE module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM manual_assets WHERE module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM search_suggestions WHERE target_module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM annotation_replies WHERE annotation_id IN (SELECT id FROM annotations WHERE module_id IN (${placeholders}))`).run(...allIds);
-          db.prepare(`DELETE FROM annotations WHERE module_id IN (${placeholders})`).run(...allIds);
-          db.prepare(`DELETE FROM modules WHERE id IN (${placeholders})`).run(...allIds);
-        })();
-      } finally {
-        db.pragma("foreign_keys = ON");
-      }
+      deleteModuleCascade(db, id);
       return { success: true };
     } catch (err) {
       console.error("Delete Module Error:", err);
@@ -1132,10 +1075,7 @@ app.whenReady().then(() => {
 
             if (nextBatch.length === 0) {
               remaining.forEach((m) => {
-                let content = m.content_html || "";
-                Object.keys(urlMap).forEach((oldUrl) => {
-                  content = content.replaceAll(oldUrl, urlMap[oldUrl]);
-                });
+                const content = rewriteAssetUrls(m.content_html || "", urlMap);
                 const info = insertModule.run(newManualId, null, m.title, m.node_type, content, m.order_index || 0, m.bg_color || null);
                 idMap[m.id] = info.lastInsertRowid;
               });
@@ -1144,11 +1084,7 @@ app.whenReady().then(() => {
 
             nextBatch.forEach((m) => {
               const parentId = m.parent_id ? idMap[m.parent_id] : null;
-              let content = m.content_html || "";
-
-              Object.keys(urlMap).forEach((oldUrl) => {
-                content = content.replaceAll(oldUrl, urlMap[oldUrl]);
-              });
+              const content = rewriteAssetUrls(m.content_html || "", urlMap);
 
               const info = insertModule.run(
                 newManualId,
@@ -1170,14 +1106,7 @@ app.whenReady().then(() => {
           const newlyInsertedMods = db.prepare("SELECT id, content_html FROM modules WHERE manual_id = ?").all(newManualId);
           for (const nm of newlyInsertedMods) {
             if (!nm.content_html) continue;
-            let updatedContent = nm.content_html;
-            for (const [oldId, newId] of Object.entries(idMap)) {
-              updatedContent = updatedContent
-                .replaceAll(`#mod-${oldId}`, `#mod-${newId}`)
-                .replaceAll(`data-module-id="${oldId}"`, `data-module-id="${newId}"`)
-                .replaceAll(`data-module-id=\\"${oldId}\\"`, `data-module-id=\\"${newId}\\"`)
-                .replaceAll(`jumpToModule(${oldId})`, `jumpToModule(${newId})`);
-            }
+            const updatedContent = remapModuleLinks(nm.content_html, idMap);
             if (updatedContent !== nm.content_html) {
               updateModContent.run(updatedContent, nm.id);
             }
@@ -1266,10 +1195,16 @@ app.whenReady().then(() => {
           // 8. Restore Revisions (if included)
           if (data.revisions && Array.isArray(data.revisions)) {
             const insertRev = db.prepare(
-              `INSERT INTO revisions (manual_id, ecn_number, revision_code, description, author, status, pdf_path) VALUES (?, ?, ?, ?, ?, ?, ?)`
+              `INSERT INTO revisions (manual_id, version, change_details, author, pdf_path) VALUES (?, ?, ?, ?, ?)`
             );
             data.revisions.forEach((r) => {
-              insertRev.run(newManualId, r.ecn_number || "ECN-001", r.revision_code || "1.0", r.description || "", r.author || "OEM", r.status || "APPROVED", r.pdf_path || "");
+              insertRev.run(
+                newManualId,
+                r.version || r.revision_code || "1.0",
+                r.change_details || r.description || "",
+                r.author || "OEM",
+                r.pdf_path || null
+              );
             });
           }
         });
@@ -1294,11 +1229,7 @@ app.whenReady().then(() => {
         "SELECT id, parent_id, title, node_type, bg_color FROM modules WHERE manual_id = ? ORDER BY order_index",
       )
       .all(manualId);
-    const buildTree = (pid) =>
-      nodes
-        .filter((n) => n.parent_id === pid)
-        .map((n) => ({ ...n, children: buildTree(n.id) }));
-    return buildTree(null);
+    return buildModuleTree(nodes);
   });
 
   ipcMain.handle("ietm:get-content", (e, moduleId) => {
@@ -1914,10 +1845,9 @@ app.whenReady().then(() => {
 
     try {
       const srcPath = filePaths[0];
-      const isDev = process.env.VITE_APP_NODE_ENV === "development";
-      const targetDbPath = isDev
-        ? path.join(process.cwd(), "ietm_core_secure.db")
-        : path.join(app.getPath("userData"), "ietm_core_secure.db");
+      const targetDbPath = process.env.IETM_DB_PATH
+        ? path.resolve(process.env.IETM_DB_PATH)
+        : dbPath;
 
       fs.copyFileSync(srcPath, targetDbPath);
       return { success: true, message: "Database restored successfully." };
